@@ -1,106 +1,96 @@
 #include <ncurses.h>
 #include <stdlib.h>
 #include <unistd.h>
-#include <sys/wait.h>
+#include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <time.h>
 #include <errno.h>
 
-// Linked list node for storing PIDs
-typedef struct pid_node {
-    pid_t pid;
-    struct pid_node *next;
-} pid_node_t;
+// Structure to pass data to threads
+typedef struct {
+    size_t total_mb;
+    volatile sig_atomic_t should_exit;
+} thread_data_t;
 
-pid_node_t *pid_list = NULL;
-volatile sig_atomic_t child_should_exit = 0;
+// Linked list node for storing thread IDs
+typedef struct thread_node {
+    pthread_t thread;
+    thread_data_t *data;
+    struct thread_node *next;
+} thread_node_t;
 
-// Signal handler for child processes
-void child_signal_handler(int sig) {
-    if (sig == SIGUSR1) {
-        child_should_exit = 1;
-    }
-}
+thread_node_t *thread_list = NULL;
+pthread_mutex_t list_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-// Function to add PID to linked list
-void add_pid(pid_t pid) {
-    pid_node_t *new_node = malloc(sizeof(pid_node_t));
+// Function to add thread to linked list
+void add_thread(pthread_t thread, thread_data_t *data) {
+    thread_node_t *new_node = malloc(sizeof(thread_node_t));
     if (new_node) {
-        new_node->pid = pid;
-        new_node->next = pid_list;
-        pid_list = new_node;
+        new_node->thread = thread;
+        new_node->data = data;
+        pthread_mutex_lock(&list_mutex);
+        new_node->next = thread_list;
+        thread_list = new_node;
+        pthread_mutex_unlock(&list_mutex);
     }
 }
 
-// Function to terminate all child processes and clean up
-void cleanup_processes() {
-    pid_node_t *current = pid_list;
+// Function to terminate all threads and clean up
+void cleanup_threads() {
+    thread_node_t *current;
+
+    // Signal all threads to exit
+    pthread_mutex_lock(&list_mutex);
+    current = thread_list;
     while (current) {
-        // Send SIGUSR1 to tell child to exit gracefully
-        kill(current->pid, SIGUSR1);
-        current = current->next;
-    }
-    
-    // Wait for all children to terminate
-    int status;
-    while (waitpid(-1, &status, WNOHANG) > 0);
-    
-    // If any children are still running after a short delay, force kill them
-    usleep(500000); // Wait 500ms
-    
-    current = pid_list;
-    while (current) {
-        // Check if process is still alive
-        if (kill(current->pid, 0) == 0 || errno == EPERM) {
-            // Process exists, send SIGTERM as backup
-            kill(current->pid, SIGTERM);
+        if (current->data) {
+            current->data->should_exit = 1;
         }
         current = current->next;
     }
-    
-    // Final wait
-    while (waitpid(-1, &status, WNOHANG) > 0);
-    
+    pthread_mutex_unlock(&list_mutex);
+
+    // Wait for all threads to finish
+    current = thread_list;
+    while (current) {
+        void *result;
+        pthread_join(current->thread, &result);
+        current = current->next;
+    }
+
     // Free the linked list
-    while (pid_list) {
-        pid_node_t *temp = pid_list;
-        pid_list = pid_list->next;
+    pthread_mutex_lock(&list_mutex);
+    while (thread_list) {
+        thread_node_t *temp = thread_list;
+        thread_list = thread_list->next;
+        if (temp->data) {
+            free(temp->data);
+        }
         free(temp);
     }
+    pthread_mutex_unlock(&list_mutex);
 }
 
-// Child process function
-void child_process(size_t total_mb) {
+// Thread function for memory allocation
+void *memory_allocation_thread(void *arg) {
+    thread_data_t *data = (thread_data_t *)arg;
     const size_t increment_mb = 10;
     const size_t increment_bytes = increment_mb * 1024 * 1024;
     size_t allocated = 0;
     int null_count = 0;
     void **blocks = NULL;
     size_t block_count = 0;
-    
-    // Set up signal handler for graceful exit
-    struct sigaction sa;
-    sa.sa_handler = child_signal_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;
-    sigaction(SIGUSR1, &sa, NULL);
-    
-    // Block SIGUSR1 initially so we can use sigwaitinfo
-    sigset_t set;
-    sigemptyset(&set);
-    sigaddset(&set, SIGUSR1);
-    sigprocmask(SIG_BLOCK, &set, NULL);
-    
+
     // Allocate memory in increments until target reached or failure condition met
-    while (allocated < total_mb * 1024 * 1024 && null_count < 10 && !child_should_exit) {
+    while (allocated < data->total_mb * 1024 * 1024 && null_count < 10 && !data->should_exit) {
         void *block = malloc(increment_bytes);
         if (block == NULL) {
             null_count++;
-            // Sleep for 100ms, but check for exit signal during sleep
+            // Sleep for 100ms, but check for exit flag during sleep
             struct timespec ts = {0, 100000000}; // 100ms in nanoseconds
             while (ts.tv_sec > 0 || ts.tv_nsec > 0) {
-                if (child_should_exit) break;
+                if (data->should_exit) break;
                 struct timespec remaining;
                 if (nanosleep(&ts, &remaining) == 0) {
                     break;
@@ -109,11 +99,11 @@ void child_process(size_t total_mb) {
             }
             continue;
         }
-        
+
         // Reset null counter on successful allocation
         null_count = 0;
         allocated += increment_bytes;
-        
+
         // Store the pointer so we don't lose it
         void **temp = realloc(blocks, (block_count + 1) * sizeof(void*));
         if (temp) {
@@ -124,11 +114,11 @@ void child_process(size_t total_mb) {
             free(block);
             null_count++;
         }
-        
-        // Sleep for 100ms, but check for exit signal
+
+        // Sleep for 100ms, but check for exit flag
         struct timespec ts = {0, 100000000}; // 100ms
         while (ts.tv_sec > 0 || ts.tv_nsec > 0) {
-            if (child_should_exit) break;
+            if (data->should_exit) break;
             struct timespec remaining;
             if (nanosleep(&ts, &remaining) == 0) {
                 break;
@@ -136,21 +126,14 @@ void child_process(size_t total_mb) {
             ts = remaining;
         }
     }
-    
-    // Now wait for SIGUSR1 signal to exit
-    // But first, check if we should already exit
-    if (!child_should_exit) {
-        // Wait for the signal
-        int sig;
-        sigwait(&set, &sig);
-    }
-    
+
     // Clean up allocated memory before exiting
     for (size_t i = 0; i < block_count; i++) {
         free(blocks[i]);
     }
     free(blocks);
-    exit(0);
+
+    return NULL;
 }
 
 int main() {
@@ -159,34 +142,35 @@ int main() {
     cbreak();
     noecho();
     keypad(stdscr, TRUE);
-    
+
     // Hide cursor
     curs_set(0);
-    
+
     int choice = 0;
     int highlight = 0;
     const char *choices[] = {"Allocate 10MB", "Allocate 100MB", "Allocate 1000MB", "Exit"};
     int n_choices = sizeof(choices) / sizeof(choices[0]);
-    
+
     // Main menu loop
     while (1) {
         clear();
-        
+
         mvprintw(2, 2, "Memory Allocation Menu");
         mvprintw(3, 2, "Use arrow keys to navigate, Enter to select");
-        
-        // Count active processes
+
+        // Count active threads
         int active_count = 0;
-        pid_node_t *current = pid_list;
+        pthread_mutex_lock(&list_mutex);
+        thread_node_t *current = thread_list;
         while (current) {
-            // Check if process is still alive
-            if (kill(current->pid, 0) == 0 || errno == EPERM) {
-                active_count++;
-            }
+            // Since we're using pthreads, we count all threads in our list
+            active_count++;
             current = current->next;
         }
-        mvprintw(4, 2, "Active processes: %d", active_count);
-        
+        pthread_mutex_unlock(&list_mutex);
+
+        mvprintw(4, 2, "Active threads: %d", active_count);
+
         // Display menu options
         for (int i = 0; i < n_choices; i++) {
             if (i == highlight) {
@@ -197,9 +181,9 @@ int main() {
                 mvprintw(6 + i, 4, "%s", choices[i]);
             }
         }
-        
+
         refresh();
-        
+
         int ch = getch();
         switch (ch) {
             case KEY_UP:
@@ -212,33 +196,35 @@ int main() {
                 choice = highlight;
                 if (choice == 3) { // Exit option
                     endwin();
-                    cleanup_processes();
+                    cleanup_threads();
                     return 0;
                 } else {
-                    // Spawn child process
-                    pid_t pid = fork();
-                    if (pid == 0) {
-                        // Child process
-                        endwin(); // End ncurses in child
-                        size_t mb = (choice == 0) ? 10 : (choice == 1) ? 100 : 1000;
-                        child_process(mb);
-                    } else if (pid > 0) {
-                        // Parent process
-                        add_pid(pid);
+                    // Create a new thread for memory allocation
+                    pthread_t thread;
+                    thread_data_t *data = malloc(sizeof(thread_data_t));
+                    if (data) {
+                        data->total_mb = (choice == 0) ? 10 : (choice == 1) ? 100 : 1000;
+                        data->should_exit = 0;
+
+                        if (pthread_create(&thread, NULL, memory_allocation_thread, data) == 0) {
+                            add_thread(thread, data);
+                        } else {
+                            free(data);
+                        }
                     }
-                    // Continue showing menu after spawning
+                    // Continue showing menu after spawning thread
                 }
                 break;
             case 'q':
             case 'Q':
                 // Allow quick exit with Q/q
                 endwin();
-                cleanup_processes();
+                cleanup_threads();
                 return 0;
         }
     }
-    
+
     endwin();
-    cleanup_processes();
+    cleanup_threads();
     return 0;
 }
