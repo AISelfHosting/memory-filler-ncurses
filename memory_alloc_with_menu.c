@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include <ncurses.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -6,6 +7,7 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <sys/time.h>
 
 // Structure to pass data to threads
 typedef struct {
