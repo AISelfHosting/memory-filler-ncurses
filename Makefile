@@ -2,7 +2,7 @@
 
 CC = gcc
 CFLAGS = -Wall -Wextra -std=c99 -O2
-LDFLAGS = -lncurses -lpthread
+LDFLAGS = -lncurses -lmenu -lpthread
 
 # Default target
 .PHONY: all

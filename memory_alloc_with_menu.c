@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include <ncurses.h>
+#include <menu.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -148,84 +149,128 @@ int main() {
     // Hide cursor
     curs_set(0);
 
-    int choice = 0;
-    int highlight = 0;
-    const char *choices[] = {"Allocate 10MB", "Allocate 100MB", "Allocate 1000MB", "Exit"};
-    int n_choices = sizeof(choices) / sizeof(choices[0]);
+    // Define menu items
+    const char *choices[] = {
+        "Allocate 10MB",
+        "Allocate 100MB",
+        "Allocate 1000MB",
+        "Exit",
+        (char *)NULL
+    };
 
-    // Main menu loop
-    while (1) {
-        clear();
+    // Create menu items
+    ITEM **my_items = (ITEM **)calloc(5, sizeof(ITEM *));
+    for(int i = 0; i < 4; i++) {
+        my_items[i] = new_item(choices[i], NULL);
+    }
+    my_items[4] = (ITEM *)NULL;
 
-        mvprintw(2, 2, "Memory Allocation Menu");
-        mvprintw(3, 2, "Use arrow keys to navigate, Enter to select");
+    // Create the menu
+    MENU *my_menu = new_menu((ITEM **)my_items);
 
-        // Count active threads
-        int active_count = 0;
+    // Position the menu
+    set_menu_mark(my_menu, " * ");
+
+    // Create a window for the menu
+    WINDOW *menu_win = newwin(10, 40, 4, 4);
+    keypad(menu_win, TRUE);
+
+    // Set main window and sub-window for the menu
+    set_menu_win(my_menu, menu_win);
+    set_menu_sub(my_menu, derwin(menu_win, 6, 38, 3, 1));
+
+    // Display the menu
+    box(menu_win, 0, 0);
+    refresh();
+    post_menu(my_menu);
+
+    mvprintw(1, 2, "Memory Allocation Menu");
+    mvprintw(2, 2, "Use arrow keys to navigate, Enter to select");
+
+    wrefresh(menu_win);
+
+    int ch;
+    while ((ch = wgetch(menu_win)) != 'q' && ch != 'Q') {
+        switch(ch) {
+            case KEY_DOWN:
+            case 'j':
+                menu_driver(my_menu, REQ_DOWN_ITEM);
+                break;
+            case KEY_UP:
+            case 'k':
+                menu_driver(my_menu, REQ_UP_ITEM);
+                break;
+            case '\n': // Enter key
+            {
+                ITEM *cur_item = current_item(my_menu);
+                const char *selected_item_name = item_name(cur_item);
+
+                if (strcmp(selected_item_name, "Exit") == 0) {
+                    unpost_menu(my_menu);
+                    free_menu(my_menu);
+                    for(int i = 0; i < 4; i++)
+                        free_item(my_items[i]);
+                    free(my_items);
+                    delwin(menu_win);
+                    endwin();
+                    cleanup_threads();
+                    return 0;
+                } else {
+                    // Determine which option was selected and create thread
+                    size_t mb_to_allocate = 0;
+
+                    if (strcmp(selected_item_name, "Allocate 10MB") == 0) {
+                        mb_to_allocate = 10;
+                    } else if (strcmp(selected_item_name, "Allocate 100MB") == 0) {
+                        mb_to_allocate = 100;
+                    } else if (strcmp(selected_item_name, "Allocate 1000MB") == 0) {
+                        mb_to_allocate = 1000;
+                    }
+
+                    if (mb_to_allocate > 0) {
+                        // Create a new thread for memory allocation
+                        pthread_t thread;
+                        thread_data_t *data = malloc(sizeof(thread_data_t));
+                        if (data) {
+                            data->total_mb = mb_to_allocate;
+                            data->should_exit = 0;
+
+                            if (pthread_create(&thread, NULL, memory_allocation_thread, data) == 0) {
+                                add_thread(thread, data);
+                            } else {
+                                free(data);
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        wrefresh(menu_win);
+
+        // Update active threads count
         pthread_mutex_lock(&list_mutex);
+        int active_count = 0;
         thread_node_t *current = thread_list;
         while (current) {
-            // Since we're using pthreads, we count all threads in our list
             active_count++;
             current = current->next;
         }
         pthread_mutex_unlock(&list_mutex);
 
-        mvprintw(4, 2, "Active threads: %d", active_count);
-
-        // Display menu options
-        for (int i = 0; i < n_choices; i++) {
-            if (i == highlight) {
-                attron(A_REVERSE);
-                mvprintw(6 + i, 4, "%s", choices[i]);
-                attroff(A_REVERSE);
-            } else {
-                mvprintw(6 + i, 4, "%s", choices[i]);
-            }
-        }
-
+        // Clear and update the active threads line
+        mvprintw(3, 2, "                                           "); // Clear line
+        mvprintw(3, 2, "Active threads: %d", active_count);
         refresh();
-
-        int ch = getch();
-        switch (ch) {
-            case KEY_UP:
-                highlight = (highlight - 1 + n_choices) % n_choices;
-                break;
-            case KEY_DOWN:
-                highlight = (highlight + 1) % n_choices;
-                break;
-            case '\n': // Enter key
-                choice = highlight;
-                if (choice == 3) { // Exit option
-                    endwin();
-                    cleanup_threads();
-                    return 0;
-                } else {
-                    // Create a new thread for memory allocation
-                    pthread_t thread;
-                    thread_data_t *data = malloc(sizeof(thread_data_t));
-                    if (data) {
-                        data->total_mb = (choice == 0) ? 10 : (choice == 1) ? 100 : 1000;
-                        data->should_exit = 0;
-
-                        if (pthread_create(&thread, NULL, memory_allocation_thread, data) == 0) {
-                            add_thread(thread, data);
-                        } else {
-                            free(data);
-                        }
-                    }
-                    // Continue showing menu after spawning thread
-                }
-                break;
-            case 'q':
-            case 'Q':
-                // Allow quick exit with Q/q
-                endwin();
-                cleanup_threads();
-                return 0;
-        }
     }
 
+    // Clean up
+    unpost_menu(my_menu);
+    free_menu(my_menu);
+    for(int i = 0; i < 4; i++)
+        free_item(my_items[i]);
+    free(my_items);
+    delwin(menu_win);
     endwin();
     cleanup_threads();
     return 0;
