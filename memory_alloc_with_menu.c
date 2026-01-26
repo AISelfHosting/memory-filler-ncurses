@@ -14,6 +14,7 @@
 typedef struct {
     size_t total_mb;
     volatile sig_atomic_t should_exit;
+    volatile sig_atomic_t should_free_memory;
 } thread_data_t;
 
 // Linked list node for storing thread IDs
@@ -43,11 +44,12 @@ void add_thread(pthread_t thread, thread_data_t *data) {
 void cleanup_threads() {
     thread_node_t *current;
 
-    // Signal all threads to exit
+    // Signal all threads to free their memory and exit
     pthread_mutex_lock(&list_mutex);
     current = thread_list;
     while (current) {
         if (current->data) {
+            current->data->should_free_memory = 1;
             current->data->should_exit = 1;
         }
         current = current->next;
@@ -128,6 +130,12 @@ void *memory_allocation_thread(void *arg) {
             }
             ts = remaining;
         }
+    }
+
+    // Wait until we're told to free memory
+    while (!data->should_free_memory && !data->should_exit) {
+        struct timespec ts = {0, 100000000}; // 100ms
+        nanosleep(&ts, NULL);
     }
 
     // Clean up allocated memory before exiting
@@ -234,6 +242,7 @@ int main() {
                         if (data) {
                             data->total_mb = mb_to_allocate;
                             data->should_exit = 0;
+                            data->should_free_memory = 0;
 
                             if (pthread_create(&thread, NULL, memory_allocation_thread, data) == 0) {
                                 add_thread(thread, data);
