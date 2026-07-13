@@ -14,8 +14,9 @@
 // Structure to pass data to threads
 typedef struct {
     size_t total_mb;
-    volatile sig_atomic_t should_exit;
-    volatile sig_atomic_t should_free_memory;
+    volatile sig_atomic_t should_read_memory; // Set by main to tell thread to read through its memory
+    volatile sig_atomic_t should_exit;        // Set by main to tell thread to stop
+    volatile sig_atomic_t should_free_memory; // Set by main to tell thread to free memory and exit
 } thread_data_t;
 
 // Linked list node for storing thread IDs
@@ -234,12 +235,16 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                     thread_node->data->should_exit = 1;
 
                     // Print confirmation
-                    mvwprintw(option_menu_win, 11, 1, "Thread signaled to exit. Press any key...");
+                    mvwprintw(option_menu_win, 11, 1, "Thread signaled to exit.");
                     wrefresh(option_menu_win);
                     wgetch(option_menu_win);
                 } else if (strcmp(option_name, "Read Thread Memory") == 0) {
-                    // Just print a message since we can't directly access another thread's memory
-                    mvwprintw(option_menu_win, 11, 1, "Memory read simulated. Press any key...");
+                    // Signal the thread to read through all its allocated memory
+                    // This forces page-ins if memory was swapped out
+                    thread_node->data->should_read_memory = 1;
+
+                    // Print confirmation
+                    mvwprintw(option_menu_win, 11, 1, "Thread signaled to read memory.");
                     wrefresh(option_menu_win);
                     wgetch(option_menu_win);
                 }
@@ -376,10 +381,31 @@ void *memory_allocation_thread(void *arg) {
         close(urandom_fd);
     }
 
-    // Wait until we're told to free memory
+    // Wait until we're told to read memory, free memory, or exit
     while (!data->should_free_memory && !data->should_exit) {
+        if (data->should_read_memory) {
+            // Read one byte from every 4KB page to force page-ins from swap
+            for (size_t i = 0; i < block_count; i++) {
+                volatile char *ptr = (volatile char *)blocks[i];
+                for (size_t j = 0; j < increment_bytes; j += 4096) {
+                    volatile char dummy = ptr[j];
+                    (void)dummy;
+                }
+            }
+            data->should_read_memory = 0;
+        }
+
+        // Sleep for 100ms, but check for flags during sleep
         struct timespec ts = {0, 100000000}; // 100ms
-        nanosleep(&ts, NULL);
+        while (ts.tv_sec > 0 || ts.tv_nsec > 0) {
+            if (data->should_exit || data->should_free_memory || data->should_read_memory)
+                break;
+            struct timespec remaining;
+            if (nanosleep(&ts, &remaining) == 0) {
+                break;
+            }
+            ts = remaining;
+        }
     }
 
     // Clean up allocated memory before exiting
@@ -489,6 +515,7 @@ int main() {
                         thread_data_t *data = malloc(sizeof(thread_data_t));
                         if (data) {
                             data->total_mb = mb_to_allocate;
+                            data->should_read_memory = 0;
                             data->should_exit = 0;
                             data->should_free_memory = 0;
 
