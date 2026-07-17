@@ -86,22 +86,21 @@ void show_threads_submenu() {
     set_menu_mark(thread_menu, " * ");
 
     // Create a window for the thread menu
-    WINDOW *thread_menu_win = newwin(20, 60, 2, 2);
+    WINDOW *thread_menu_win = newwin(18, 60, 2, 2);
     keypad(thread_menu_win, TRUE);
 
     // Set main window and sub-window for the menu
     set_menu_win(thread_menu, thread_menu_win);
-    set_menu_sub(thread_menu, derwin(thread_menu_win, 16, 58, 3, 1));
+    set_menu_sub(thread_menu, derwin(thread_menu_win, 14, 58, 3, 1));
 
     // Display the menu
     box(thread_menu_win, 0, 0);
     mvwprintw(thread_menu_win, 1, 1, "Active Threads:");
-    mvwprintw(thread_menu_win, 18, 1, "Press 'q' to return to main menu");
     wrefresh(thread_menu_win);
     post_menu(thread_menu);
 
     int ch;
-    while ((ch = wgetch(thread_menu_win)) != 'q' && ch != 'Q') {
+    while ((ch = wgetch(thread_menu_win)) != KEY_RESIZE) {
         switch(ch) {
             case KEY_DOWN:
             case 'j':
@@ -145,6 +144,8 @@ void show_threads_submenu() {
                         if (current) {
                             // Show options for this thread
                             show_thread_options_submenu(current);
+                            // Break out so the thread list menu is rebuilt
+                            break;
                         }
                     }
                 }
@@ -190,22 +191,21 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
     set_menu_mark(option_menu, " * ");
 
     // Create a window for the option menu
-    WINDOW *option_menu_win = newwin(12, 50, 4, 4);
+    WINDOW *option_menu_win = newwin(10, 50, 4, 4);
     keypad(option_menu_win, TRUE);
 
     // Set main window and sub-window for the menu
     set_menu_win(option_menu, option_menu_win);
-    set_menu_sub(option_menu, derwin(option_menu_win, 8, 48, 3, 1));
+    set_menu_sub(option_menu, derwin(option_menu_win, 6, 48, 3, 1));
 
     // Display the menu
     box(option_menu_win, 0, 0);
     mvwprintw(option_menu_win, 1, 1, "Options for Thread %lu:", (unsigned long)thread_node->thread);
-    mvwprintw(option_menu_win, 10, 1, "Press 'q' to return");
     wrefresh(option_menu_win);
     post_menu(option_menu);
 
     int ch;
-    while ((ch = wgetch(option_menu_win)) != 'q' && ch != 'Q') {
+    while ((ch = wgetch(option_menu_win)) != KEY_RESIZE) {
         switch(ch) {
             case KEY_DOWN:
             case 'j':
@@ -234,8 +234,30 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                     thread_node->data->should_free_memory = 1;
                     thread_node->data->should_exit = 1;
 
+                    // Remove the node from the linked list
+                    thread_node_t *prev = NULL;
+                    thread_node_t *curr = thread_list;
+                    while (curr) {
+                        if (curr == thread_node) {
+                            if (prev) {
+                                prev->next = curr->next;
+                            } else {
+                                thread_list = curr->next;
+                            }
+                            break;
+                        }
+                        prev = curr;
+                        curr = curr->next;
+                    }
+
+                    // Wait for the thread to finish and free its data
+                    void *result;
+                    pthread_join(thread_node->thread, &result);
+                    free(thread_node->data);
+                    free(thread_node);
+
                     // Print confirmation
-                    mvwprintw(option_menu_win, 11, 1, "Thread signaled to exit.");
+                    mvwprintw(option_menu_win, 2, 1, "Thread exited and removed.");
                     wrefresh(option_menu_win);
                     wgetch(option_menu_win);
                 } else if (strcmp(option_name, "Read Thread Memory") == 0) {
@@ -244,7 +266,7 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                     thread_node->data->should_read_memory = 1;
 
                     // Print confirmation
-                    mvwprintw(option_menu_win, 11, 1, "Thread signaled to read memory.");
+                    mvwprintw(option_menu_win, 2, 1, "Thread signaled to read memory.");
                     wrefresh(option_menu_win);
                     wgetch(option_menu_win);
                 }
@@ -465,11 +487,13 @@ int main() {
 
     mvprintw(1, 2, "Memory Allocation Menu");
     mvprintw(2, 2, "Use arrow keys to navigate, Enter to select");
+    mvprintw(3, 2, "Active threads: 0");
 
+    refresh();
     wrefresh(menu_win);
 
     int ch;
-    while ((ch = wgetch(menu_win)) != 'q' && ch != 'Q') {
+    while ((ch = wgetch(menu_win)) != KEY_RESIZE) {
         switch(ch) {
             case KEY_DOWN:
             case 'j':
@@ -497,6 +521,11 @@ int main() {
                 } else if (strcmp(selected_item_name, "View Active Threads") == 0) {
                     // Show submenu for active threads
                     show_threads_submenu();
+                    // Redraw the main menu header after returning from submenu
+                    mvprintw(1, 2, "Memory Allocation Menu");
+                    mvprintw(2, 2, "Use arrow keys to navigate, Enter to select");
+                    wrefresh(menu_win);
+                    refresh();
                 } else {
                     // Determine which option was selected and create thread
                     size_t mb_to_allocate = 0;
@@ -531,6 +560,7 @@ int main() {
             }
         }
         wrefresh(menu_win);
+        refresh();
 
         // Update active threads count
         pthread_mutex_lock(&list_mutex);
