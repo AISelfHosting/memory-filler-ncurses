@@ -36,6 +36,74 @@ void *memory_allocation_thread(void *arg);
 void show_threads_submenu();
 void show_thread_options_submenu(thread_node_t *thread_node);
 
+// Function to create the main menu window and menu
+void create_main_menu(MENU **out_menu, WINDOW **out_menu_win, ITEM ***out_items, const char *choices[]) {
+    // Create menu items
+    ITEM **my_items = (ITEM **)calloc(6, sizeof(ITEM *));
+    for(int i = 0; i < 5; i++) {
+        my_items[i] = new_item(choices[i], NULL);
+    }
+    my_items[5] = (ITEM *)NULL;
+
+    MENU *my_menu = new_menu((ITEM **)my_items);
+    set_menu_mark(my_menu, " * ");
+
+    WINDOW *menu_win = newwin(10, 40, 4, 4);
+    keypad(menu_win, TRUE);
+
+    set_menu_win(my_menu, menu_win);
+    set_menu_sub(my_menu, derwin(menu_win, 6, 38, 3, 1));
+
+    box(menu_win, 0, 0);
+    wrefresh(menu_win);
+    post_menu(my_menu);
+
+    *out_menu = my_menu;
+    *out_menu_win = menu_win;
+    *out_items = my_items;
+}
+
+// Function to destroy the main menu window and menu
+void destroy_main_menu(MENU *my_menu, WINDOW *menu_win, ITEM **my_items) {
+    unpost_menu(my_menu);
+    free_menu(my_menu);
+    for(int i = 0; i < 5; i++)
+        free_item(my_items[i]);
+    free(my_items);
+    delwin(menu_win);
+}
+
+// Function to redraw the main menu area
+void redraw_main_menu(MENU *my_menu, WINDOW *menu_win) {
+    erase();
+    refresh();
+    mvprintw(1, 2, "Memory Allocation Menu");
+    mvprintw(2, 2, "Use arrow keys to navigate, Enter to select");
+    werase(menu_win);
+    box(menu_win, 0, 0);
+    post_menu(my_menu);
+    wrefresh(menu_win);
+    refresh();
+}
+
+// Function to redraw the thread submenu after resize
+void redraw_thread_submenu(MENU *thread_menu, WINDOW *thread_menu_win) {
+    werase(thread_menu_win);
+    box(thread_menu_win, 0, 0);
+    mvwprintw(thread_menu_win, 1, 1, "Active Threads:");
+    post_menu(thread_menu);
+    wrefresh(thread_menu_win);
+}
+
+// Function to redraw the thread options submenu after resize
+void redraw_thread_options_submenu(MENU *option_menu, WINDOW *option_menu_win, thread_node_t *thread_node) {
+    werase(option_menu_win);
+    box(option_menu_win, 0, 0);
+    mvwprintw(option_menu_win, 1, 1, "Options for Thread %lu:", (unsigned long)thread_node->thread);
+    post_menu(option_menu);
+    wrefresh(option_menu_win);
+}
+
 // Function to add thread to linked list
 void add_thread(pthread_t thread, thread_data_t *data) {
     thread_node_t *new_node = malloc(sizeof(thread_node_t));
@@ -81,17 +149,24 @@ void show_threads_submenu() {
     thread_items[idx] = new_item(back_item_name, NULL);
     thread_items[idx + 1] = (ITEM *)NULL;
 
+    // Calculate window sizes dynamically based on item count
+    int menu_rows = active_count + 4;   // title line + top/bottom padding + items
+    int sub_rows = active_count + 1;    // items + bottom padding
+    int menu_cols = 60;
+    int sub_cols = 58;
+
     // Create the thread menu
     MENU *thread_menu = new_menu((ITEM **)thread_items);
     set_menu_mark(thread_menu, " * ");
+    set_menu_format(thread_menu, sub_rows, 1);
 
     // Create a window for the thread menu
-    WINDOW *thread_menu_win = newwin(18, 60, 2, 2);
+    WINDOW *thread_menu_win = newwin(menu_rows, menu_cols, 2, 2);
     keypad(thread_menu_win, TRUE);
 
     // Set main window and sub-window for the menu
     set_menu_win(thread_menu, thread_menu_win);
-    set_menu_sub(thread_menu, derwin(thread_menu_win, 14, 58, 3, 1));
+    set_menu_sub(thread_menu, derwin(thread_menu_win, sub_rows, sub_cols, 3, 1));
 
     // Display the menu
     box(thread_menu_win, 0, 0);
@@ -100,7 +175,13 @@ void show_threads_submenu() {
     post_menu(thread_menu);
 
     int ch;
-    while ((ch = wgetch(thread_menu_win)) != KEY_RESIZE) {
+    while (1) {
+        ch = wgetch(thread_menu_win);
+        if (ch == KEY_RESIZE) {
+            resize_term(0, 0);
+            redraw_thread_submenu(thread_menu, thread_menu_win);
+            continue;
+        }
         switch(ch) {
             case KEY_DOWN:
             case 'j':
@@ -144,7 +225,8 @@ void show_threads_submenu() {
                         if (current) {
                             // Show options for this thread
                             show_thread_options_submenu(current);
-                            // Break out so the thread list menu is rebuilt
+                            // Clear and redraw the thread menu after returning from options submenu
+                            redraw_thread_submenu(thread_menu, thread_menu_win);
                             break;
                         }
                     }
@@ -155,11 +237,11 @@ void show_threads_submenu() {
         wrefresh(thread_menu_win);
     }
 
-    // Clean up
+    // Clean up (unreachable, but for safety)
     unpost_menu(thread_menu);
     free_menu(thread_menu);
     for(int i = 0; i < active_count + 1; i++) {
-        char *item_text = (char*)item_name(thread_items[i]); // Get the dynamically allocated names
+        char *item_text = (char*)item_name(thread_items[i]);
         if (item_text) {
             free(item_text);
         }
@@ -205,7 +287,13 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
     post_menu(option_menu);
 
     int ch;
-    while ((ch = wgetch(option_menu_win)) != KEY_RESIZE) {
+    while (1) {
+        ch = wgetch(option_menu_win);
+        if (ch == KEY_RESIZE) {
+            resize_term(0, 0);
+            redraw_thread_options_submenu(option_menu, option_menu_win, thread_node);
+            continue;
+        }
         switch(ch) {
             case KEY_DOWN:
             case 'j':
@@ -260,6 +348,9 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                     mvwprintw(option_menu_win, 2, 1, "Thread exited and removed.");
                     wrefresh(option_menu_win);
                     wgetch(option_menu_win);
+                    // Clear the confirmation line
+                    mvwprintw(option_menu_win, 2, 1, "                                    ");
+                    wrefresh(option_menu_win);
                 } else if (strcmp(option_name, "Read Thread Memory") == 0) {
                     // Signal the thread to read through all its allocated memory
                     // This forces page-ins if memory was swapped out
@@ -269,6 +360,9 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                     mvwprintw(option_menu_win, 2, 1, "Thread signaled to read memory.");
                     wrefresh(option_menu_win);
                     wgetch(option_menu_win);
+                    // Clear the confirmation line
+                    mvwprintw(option_menu_win, 2, 1, "                                    ");
+                    wrefresh(option_menu_win);
                 }
                 break;
             }
@@ -276,7 +370,7 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
         wrefresh(option_menu_win);
     }
 
-    // Clean up
+    // Clean up (unreachable, but for safety)
     unpost_menu(option_menu);
     free_menu(option_menu);
     for(int i = 0; i < 3; i++)
@@ -459,31 +553,11 @@ int main() {
         (char *)NULL
     };
 
-    // Create menu items
-    ITEM **my_items = (ITEM **)calloc(6, sizeof(ITEM *));  // Need space for 5 items + 1 NULL terminator
-    for(int i = 0; i < 5; i++) {
-        my_items[i] = new_item(choices[i], NULL);
-    }
-    my_items[5] = (ITEM *)NULL;  // NULL terminator
-
-    // Create the menu
-    MENU *my_menu = new_menu((ITEM **)my_items);
-
-    // Position the menu
-    set_menu_mark(my_menu, " * ");
-
-    // Create a window for the menu
-    WINDOW *menu_win = newwin(10, 40, 4, 4);
-    keypad(menu_win, TRUE);
-
-    // Set main window and sub-window for the menu
-    set_menu_win(my_menu, menu_win);
-    set_menu_sub(my_menu, derwin(menu_win, 6, 38, 3, 1));
-
-    // Display the menu
-    box(menu_win, 0, 0);
-    refresh();
-    post_menu(my_menu);
+    // Create the main menu
+    MENU *my_menu = NULL;
+    WINDOW *menu_win = NULL;
+    ITEM **my_items = NULL;
+    create_main_menu(&my_menu, &menu_win, &my_items, choices);
 
     mvprintw(1, 2, "Memory Allocation Menu");
     mvprintw(2, 2, "Use arrow keys to navigate, Enter to select");
@@ -493,7 +567,16 @@ int main() {
     wrefresh(menu_win);
 
     int ch;
-    while ((ch = wgetch(menu_win)) != KEY_RESIZE) {
+    while (1) {
+        ch = wgetch(menu_win);
+        if (ch == KEY_RESIZE) {
+            resize_term(0, 0);
+            // Recreate the menu window with new dimensions
+            destroy_main_menu(my_menu, menu_win, my_items);
+            create_main_menu(&my_menu, &menu_win, &my_items, choices);
+            redraw_main_menu(my_menu, menu_win);
+            continue;
+        }
         switch(ch) {
             case KEY_DOWN:
             case 'j':
@@ -509,23 +592,14 @@ int main() {
                 const char *selected_item_name = item_name(cur_item);
 
                 if (strcmp(selected_item_name, "Exit") == 0) {
-                    unpost_menu(my_menu);
-                    free_menu(my_menu);
-                    for(int i = 0; i < 5; i++)
-                        free_item(my_items[i]);
-                    free(my_items);
-                    delwin(menu_win);
+                    destroy_main_menu(my_menu, menu_win, my_items);
                     endwin();
                     cleanup_threads();
                     return 0;
                 } else if (strcmp(selected_item_name, "View Active Threads") == 0) {
                     // Show submenu for active threads
                     show_threads_submenu();
-                    // Redraw the main menu header after returning from submenu
-                    mvprintw(1, 2, "Memory Allocation Menu");
-                    mvprintw(2, 2, "Use arrow keys to navigate, Enter to select");
-                    wrefresh(menu_win);
-                    refresh();
+                    redraw_main_menu(my_menu, menu_win);
                 } else {
                     // Determine which option was selected and create thread
                     size_t mb_to_allocate = 0;
@@ -578,13 +652,8 @@ int main() {
         refresh();
     }
 
-    // Clean up
-    unpost_menu(my_menu);
-    free_menu(my_menu);
-    for(int i = 0; i < 5; i++)
-        free_item(my_items[i]);
-    free(my_items);
-    delwin(menu_win);
+    // Clean up (unreachable, but for safety)
+    destroy_main_menu(my_menu, menu_win, my_items);
     endwin();
     cleanup_threads();
     return 0;
