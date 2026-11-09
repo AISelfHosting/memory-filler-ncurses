@@ -422,6 +422,8 @@ void cleanup_threads(void) {
 
 // Redraw the thread submenu window after a resize.
 static void redraw_thread_submenu(MENU *thread_menu, WINDOW *thread_menu_win, int active_count) {
+    // Unpost first so post_menu() below actually redraws the items
+    unpost_menu(thread_menu);
     werase(thread_menu_win);
     box(thread_menu_win, 0, 0);
     mvwprintw(thread_menu_win, 1, 2, "Active Threads (%d):", active_count);
@@ -670,6 +672,8 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
         ch = wgetch(option_menu_win);
         if (ch == KEY_RESIZE) {
             resize_term(0, 0);
+            // Unpost first so post_menu() below actually redraws the items
+            unpost_menu(option_menu);
             if (node_alive) {
                 draw_options_window_content(option_menu_win, thread_node);
             } else {
@@ -678,6 +682,7 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                 wrefresh(option_menu_win);
             }
             post_menu(option_menu);
+            wrefresh(option_menu_win);
             continue;
         }
         switch (ch) {
@@ -1051,11 +1056,16 @@ int main() {
 
         update_status_bar(active_count, total_allocated);
 
+        // Refresh the main screen first so it does not overwrite the menu
+        refresh();
+
+        // Unpost before erasing: post_menu() on an already-posted menu is a
+        // no-op, so without this the items would be erased and never redrawn.
+        unpost_menu(my_menu);
         werase(menu_win);
         box(menu_win, 0, 0);
         post_menu(my_menu);
         wrefresh(menu_win);
-        refresh();
 
         ch = wgetch(menu_win);
         if (ch == KEY_RESIZE) {
