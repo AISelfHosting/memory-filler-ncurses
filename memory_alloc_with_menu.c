@@ -75,7 +75,7 @@ void show_thread_options_submenu(thread_node_t *thread_node);
 void create_main_menu(MENU **out_menu, WINDOW **out_menu_win, ITEM ***out_items, const char *choices[]);
 void destroy_main_menu(MENU *my_menu, WINDOW *menu_win, ITEM **my_items);
 void init_colors(void);
-void draw_header_lines(void);
+void draw_header_lines(const char *help_line);
 void draw_thread_table(void);
 void update_status_bar(int active_threads, size_t total_allocated_mb);
 int show_confirmation(const char *message);
@@ -153,8 +153,8 @@ void init_colors(void)
         start_color();
         use_default_colors();
 
-        // Color pair 1: title
-        init_pair(1, COLOR_CYAN, -1);
+        // Color pair 1: light blue title (drawn with A_BOLD for a bright blue)
+        init_pair(1, COLOR_BLUE, -1);
         // Color pair 2: normal text
         init_pair(2, COLOR_WHITE, -1);
         // Color pair 3: thread names
@@ -167,6 +167,18 @@ void init_colors(void)
         init_pair(6, COLOR_RED, -1);
         // Color pair 7: status bar
         init_pair(7, COLOR_BLACK, COLOR_CYAN);
+    }
+}
+
+// Draw a title line in light blue (bold blue), or plain text without color.
+static void draw_title_line(WINDOW *win, int row, int col, const char *text)
+{
+    if (has_colors()) {
+        wattron(win, COLOR_PAIR(1) | A_BOLD);
+        mvwprintw(win, row, col, "%s", text);
+        wattroff(win, COLOR_PAIR(1) | A_BOLD);
+    } else {
+        mvwprintw(win, row, col, "%s", text);
     }
 }
 
@@ -196,6 +208,13 @@ int show_confirmation(const char *message)
 
     int ch = wgetch(win);
     delwin(win);
+
+    // Clear the area the dialog occupied so no remnants are left behind
+    for (int r = y; r < y + height; r++) {
+        mvwprintw(stdscr, r, x, "%-*s", width, "");
+    }
+    refresh();
+
     return (ch == 'y' || ch == 'Y');
 }
 
@@ -223,16 +242,10 @@ static void show_message_and_wait(WINDOW *win, int row, const char *msg)
 // ---------------------------------------------------------------------------
 
 // Draw the title and hotkey help lines at the top of the screen.
-void draw_header_lines(void)
+void draw_header_lines(const char *help_line)
 {
-    if (has_colors()) {
-        attron(COLOR_PAIR(1));
-        mvprintw(1, 2, "Memory Allocation Menu");
-        attroff(COLOR_PAIR(1));
-    } else {
-        mvprintw(1, 2, "Memory Allocation Menu");
-    }
-    mvprintw(2, 2, "Arrows/j/k: Navigate | Enter: Select | v: Threads | q: Quit");
+    draw_title_line(stdscr, 1, 2, "Memory Allocation Menu");
+    mvprintw(2, 2, "%s", help_line);
 }
 
 // Draw the active thread table to the right of the main menu.
@@ -365,6 +378,22 @@ void destroy_main_menu(MENU *my_menu, WINDOW *menu_win, ITEM **my_items) {
 // Thread list management
 // ---------------------------------------------------------------------------
 
+// Count active threads and total allocated MB.
+// The caller must hold list_mutex.
+static void get_thread_stats(int *active_count, size_t *total_allocated_mb)
+{
+    *active_count = 0;
+    *total_allocated_mb = 0;
+    thread_node_t *current = thread_list;
+    while (current) {
+        (*active_count)++;
+        if (current->data->desc) {
+            *total_allocated_mb += current->data->desc->allocated_mb;
+        }
+        current = current->next;
+    }
+}
+
 // Function to add thread to linked list
 void add_thread(pthread_t thread, thread_data_t *data) {
     thread_node_t *new_node = malloc(sizeof(thread_node_t));
@@ -420,13 +449,28 @@ void cleanup_threads(void) {
 // Thread submenu
 // ---------------------------------------------------------------------------
 
+// Draw the thread menu title line in light blue.
+static void draw_thread_menu_title(WINDOW *win, int active_count)
+{
+    char title[48];
+    snprintf(title, sizeof(title), "Active Threads (%d):", active_count);
+    draw_title_line(win, 1, 2, title);
+}
+
 // Redraw the thread submenu window after a resize.
-static void redraw_thread_submenu(MENU *thread_menu, WINDOW *thread_menu_win, int active_count) {
+static void redraw_thread_submenu(MENU *thread_menu, WINDOW *thread_menu_win,
+                                  int active_count, size_t total_allocated_mb) {
+    // Redraw the background so only the thread list is visible
+    erase();
+    draw_header_lines("Arrows/j/k: Navigate | Enter: Select | q/Esc: Back to main menu");
+    update_status_bar(active_count, total_allocated_mb);
+    refresh();
+
     // Unpost first so post_menu() below actually redraws the items
     unpost_menu(thread_menu);
     werase(thread_menu_win);
     box(thread_menu_win, 0, 0);
-    mvwprintw(thread_menu_win, 1, 2, "Active Threads (%d):", active_count);
+    draw_thread_menu_title(thread_menu_win, active_count);
     post_menu(thread_menu);
     wrefresh(thread_menu_win);
 }
@@ -468,125 +512,142 @@ static thread_node_t *find_thread_by_item(const char *item_text)
 void show_threads_submenu(void) {
     pthread_mutex_lock(&list_mutex);
 
-    // Count active threads
-    int active_count = 0;
-    thread_node_t *current = thread_list;
-    while (current) {
-        active_count++;
-        current = current->next;
-    }
-
-    // Create menu items for active threads plus "Back to Main Menu"
-    ITEM **thread_items = (ITEM **)calloc(active_count + 2, sizeof(ITEM *)); // +1 for back option, +1 for NULL
-
-    // Add thread info to menu items: name, state, size and creation time
-    current = thread_list;
-    int idx = 0;
-    while (current) {
-        char *item_text = malloc(128);
-        thread_desc_t *desc = current->data->desc;
-
-        if (desc) {
-            char time_buf[9];
-            strftime(time_buf, sizeof(time_buf), "%H:%M:%S", localtime(&desc->created_at));
-            snprintf(item_text, 128, "%-12s %-10s %5zu MB  %s",
-                     desc->name, state_to_str(desc->state),
-                     desc->total_mb, time_buf);
-        } else {
-            snprintf(item_text, 128, "Thread %lu - %zu MB",
-                     (unsigned long)current->thread, current->data->total_mb);
-        }
-        thread_items[idx++] = new_item(item_text, NULL);
-        current = current->next;
-    }
-
-    // Add "Back to Main Menu" option
-    char *back_item_name = malloc(256);
-    strcpy(back_item_name, "Back to Main Menu");
-    thread_items[idx++] = new_item(back_item_name, NULL);
-    thread_items[idx] = (ITEM *)NULL;
-
-    // Calculate window sizes dynamically based on item count.
-    // The window is wide enough to show name, state, size and creation time.
-    int menu_rows = active_count + 4;   // title line + top/bottom padding + items
-    int sub_rows = active_count + 1;    // items + bottom padding
-    int menu_cols = 75;
-    int sub_cols = 73;
-
-    // Create the thread menu
-    MENU *thread_menu = new_menu((ITEM **)thread_items);
-    set_menu_mark(thread_menu, " > ");
-    set_menu_format(thread_menu, sub_rows, 1);
-
-    // Create a window for the thread menu
-    WINDOW *thread_menu_win = newwin(menu_rows, menu_cols, 2, 2);
-    keypad(thread_menu_win, TRUE);
-
-    // Set main window and sub-window for the menu
-    set_menu_win(thread_menu, thread_menu_win);
-    set_menu_sub(thread_menu, derwin(thread_menu_win, sub_rows, sub_cols, 3, 1));
-
-    // Display the menu
-    box(thread_menu_win, 0, 0);
-    mvwprintw(thread_menu_win, 1, 2, "Active Threads (%d):", active_count);
-    wrefresh(thread_menu_win);
-    post_menu(thread_menu);
-
-    int ch;
+    // The menu is rebuilt on every pass so it always matches the current
+    // thread table (e.g. after a thread has been exited).
     while (1) {
-        ch = wgetch(thread_menu_win);
-        if (ch == KEY_RESIZE) {
-            resize_term(0, 0);
-            redraw_thread_submenu(thread_menu, thread_menu_win, active_count);
-            continue;
-        }
-        switch (ch) {
-            case KEY_DOWN:
-            case 'j':
-                menu_driver(thread_menu, REQ_DOWN_ITEM);
-                break;
-            case KEY_UP:
-            case 'k':
-                menu_driver(thread_menu, REQ_UP_ITEM);
-                break;
-            case 'q':
-            case 'Q':
-            case 27: // Escape key
-                // Quit the submenu and return to the main menu
-                goto cleanup_thread_menu;
-            case '\n': // Enter key
-            {
-                ITEM *cur_item = current_item(thread_menu);
-                const char *selected_item_name = item_name(cur_item);
+        // Count active threads and total allocated memory
+        int active_count = 0;
+        size_t total_allocated = 0;
+        get_thread_stats(&active_count, &total_allocated);
 
-                if (strcmp(selected_item_name, "Back to Main Menu") == 0) {
-                    goto cleanup_thread_menu;
-                }
+        // Create menu items for active threads plus "Back to Main Menu"
+        ITEM **thread_items = (ITEM **)calloc(active_count + 2, sizeof(ITEM *)); // +1 for back option, +1 for NULL
 
-                // Find the thread that matches the selected item
-                thread_node_t *node = find_thread_by_item(selected_item_name);
-                if (node) {
-                    // Show options for this thread
-                    show_thread_options_submenu(node);
-                    // Redraw the thread menu after returning from the options submenu
-                    redraw_thread_submenu(thread_menu, thread_menu_win, active_count);
-                }
-                break;
+        // Add thread info to menu items: name, state, size and creation time
+        thread_node_t *current = thread_list;
+        int idx = 0;
+        while (current) {
+            char *item_text = malloc(128);
+            thread_desc_t *desc = current->data->desc;
+
+            if (desc) {
+                char time_buf[9];
+                strftime(time_buf, sizeof(time_buf), "%H:%M:%S", localtime(&desc->created_at));
+                snprintf(item_text, 128, "%-12s %-10s %5zu MB  %s",
+                         desc->name, state_to_str(desc->state),
+                         desc->total_mb, time_buf);
+            } else {
+                snprintf(item_text, 128, "Thread %lu - %zu MB",
+                         (unsigned long)current->thread, current->data->total_mb);
             }
+            thread_items[idx++] = new_item(item_text, NULL);
+            current = current->next;
         }
+
+        // Add "Back to Main Menu" option
+        char *back_item_name = malloc(256);
+        strcpy(back_item_name, "Back to Main Menu");
+        thread_items[idx++] = new_item(back_item_name, NULL);
+        thread_items[idx] = (ITEM *)NULL;
+
+        // Calculate window sizes dynamically based on item count.
+        // The window is wide enough to show name, state, size and creation time.
+        int menu_rows = active_count + 5;   // borders + title + padding + items
+        int sub_rows = active_count + 1;    // items
+        int menu_cols = 75;
+        int sub_cols = 73;
+
+        // Create the thread menu
+        MENU *thread_menu = new_menu((ITEM **)thread_items);
+        set_menu_mark(thread_menu, " > ");
+        set_menu_format(thread_menu, sub_rows, 1);
+
+        // Clear the screen so only the thread list is visible
+        erase();
+        draw_header_lines("Arrows/j/k: Navigate | Enter: Select | q/Esc: Back to main menu");
+        update_status_bar(active_count, total_allocated);
+        refresh();
+
+        // Create a window for the thread menu
+        WINDOW *thread_menu_win = newwin(menu_rows, menu_cols, 4, 2);
+        keypad(thread_menu_win, TRUE);
+
+        // Set main window and sub-window for the menu
+        set_menu_win(thread_menu, thread_menu_win);
+        set_menu_sub(thread_menu, derwin(thread_menu_win, sub_rows, sub_cols, 3, 1));
+
+        // Display the menu
+        box(thread_menu_win, 0, 0);
+        draw_thread_menu_title(thread_menu_win, active_count);
         wrefresh(thread_menu_win);
+        post_menu(thread_menu);
+
+        // Set to 1 when the options submenu was visited, so the menu is
+        // rebuilt with fresh thread data before being shown again
+        int rebuild = 0;
+        int ch;
+        while (1) {
+            ch = wgetch(thread_menu_win);
+            if (ch == KEY_RESIZE) {
+                resize_term(0, 0);
+                redraw_thread_submenu(thread_menu, thread_menu_win, active_count, total_allocated);
+                continue;
+            }
+            switch (ch) {
+                case KEY_DOWN:
+                case 'j':
+                    menu_driver(thread_menu, REQ_DOWN_ITEM);
+                    break;
+                case KEY_UP:
+                case 'k':
+                    menu_driver(thread_menu, REQ_UP_ITEM);
+                    break;
+                case 'q':
+                case 'Q':
+                case 27: // Escape key
+                    // Quit the submenu and return to the main menu
+                    goto cleanup_iteration;
+                case '\n': // Enter key
+                {
+                    ITEM *cur_item = current_item(thread_menu);
+                    const char *selected_item_name = item_name(cur_item);
+
+                    if (strcmp(selected_item_name, "Back to Main Menu") == 0) {
+                        goto cleanup_iteration;
+                    }
+
+                    // Find the thread that matches the selected item
+                    thread_node_t *node = find_thread_by_item(selected_item_name);
+                    if (node) {
+                        // Show options for this thread
+                        show_thread_options_submenu(node);
+                        // Rebuild the menu so the list matches the current
+                        // thread table (e.g. after a thread has exited)
+                        rebuild = 1;
+                        goto cleanup_iteration;
+                    }
+                    break;
+                }
+            }
+            wrefresh(thread_menu_win);
+        }
+
+cleanup_iteration:
+        // Clean up this menu before the next pass or the return
+        unpost_menu(thread_menu);
+        free_menu(thread_menu);
+        for (int i = 0; i < idx; i++) {
+            free((char *)item_name(thread_items[i])); // Free the dynamically allocated names
+            free_item(thread_items[i]);
+        }
+        free(thread_items);
+        delwin(thread_menu_win);
+
+        if (!rebuild) {
+            break;
+        }
     }
 
-cleanup_thread_menu:
-    // Clean up and return to main menu
-    unpost_menu(thread_menu);
-    free_menu(thread_menu);
-    for (int i = 0; i < idx; i++) {
-        free((char *)item_name(thread_items[i])); // Free the dynamically allocated names
-        free_item(thread_items[i]);
-    }
-    free(thread_items);
-    delwin(thread_menu_win);
     pthread_mutex_unlock(&list_mutex);
 }
 
@@ -603,7 +664,9 @@ static void draw_options_window_content(WINDOW *win, thread_node_t *thread_node)
     thread_desc_t *desc = thread_node->data->desc;
 
     if (desc) {
-        mvwprintw(win, 1, 2, "Options for %s:", desc->name);
+        char title[64];
+        snprintf(title, sizeof(title), "Options for %s:", desc->name);
+        draw_title_line(win, 1, 2, title);
 
         char time_buf[20];
         strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S",
@@ -618,8 +681,10 @@ static void draw_options_window_content(WINDOW *win, thread_node_t *thread_node)
         }
     } else {
         // Fallback for threads without a description
-        mvwprintw(win, 1, 2, "Options for Thread %lu:",
-                  (unsigned long)thread_node->thread);
+        char title[64];
+        snprintf(title, sizeof(title), "Options for Thread %lu:",
+                 (unsigned long)thread_node->thread);
+        draw_title_line(win, 1, 2, title);
         mvwprintw(win, 2, 2, "  Target:    %zu MB", thread_node->data->total_mb);
     }
 
@@ -631,17 +696,16 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
     const char *options[] = {
         "Exit Thread",
         "Read Thread Memory (force page-in)",
-        "Show Thread Details",
         "Back to Thread List",
         (char *)NULL
     };
 
     // Create menu items for thread options
-    ITEM **option_items = (ITEM **)calloc(5, sizeof(ITEM *)); // 4 options + 1 NULL
-    for (int i = 0; i < 4; i++) {
+    ITEM **option_items = (ITEM **)calloc(4, sizeof(ITEM *)); // 3 options + 1 NULL
+    for (int i = 0; i < 3; i++) {
         option_items[i] = new_item(options[i], NULL);
     }
-    option_items[4] = (ITEM *)NULL;
+    option_items[3] = (ITEM *)NULL;
 
     // Create the option menu
     MENU *option_menu = new_menu((ITEM **)option_items);
@@ -651,14 +715,24 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
     // Layout:
     //   row 1:      title
     //   rows 2-7:   thread details
-    //   rows 9-14:  menu items (sub-window)
-    //   row 15:     transient message line
-    WINDOW *option_menu_win = newwin(17, 55, 4, 3);
+    //   rows 9-12:  menu items (sub-window)
+    //   row 13:     transient message line
+    WINDOW *option_menu_win = newwin(15, 55, 4, 3);
     keypad(option_menu_win, TRUE);
 
     // Set main window and sub-window for the menu
     set_menu_win(option_menu, option_menu_win);
-    set_menu_sub(option_menu, derwin(option_menu_win, 6, 53, 9, 1));
+    set_menu_sub(option_menu, derwin(option_menu_win, 4, 53, 9, 1));
+
+    // Clear the screen so only this options menu is visible.
+    // list_mutex is held by the caller, so the stats need no locking.
+    int active_count = 0;
+    size_t total_allocated = 0;
+    get_thread_stats(&active_count, &total_allocated);
+    erase();
+    draw_header_lines("Arrows/j/k: Navigate | Enter: Select | q/Esc: Back to thread list");
+    update_status_bar(active_count, total_allocated);
+    refresh();
 
     // Display the details and the menu
     draw_options_window_content(option_menu_win, thread_node);
@@ -672,6 +746,12 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
         ch = wgetch(option_menu_win);
         if (ch == KEY_RESIZE) {
             resize_term(0, 0);
+            // Redraw the background and the options window
+            get_thread_stats(&active_count, &total_allocated);
+            erase();
+            draw_header_lines("Arrows/j/k: Navigate | Enter: Select | q/Esc: Back to thread list");
+            update_status_bar(active_count, total_allocated);
+            refresh();
             // Unpost first so post_menu() below actually redraws the items
             unpost_menu(option_menu);
             if (node_alive) {
@@ -741,9 +821,23 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                         free(thread_node->data);
                         free(thread_node);
                         node_alive = 0;
+                    }
 
-                        // Print confirmation
-                        show_message_and_wait(option_menu_win, 15, "Thread exited and removed.");
+                    // The confirmation dialog overlapped this window; redraw it
+                    // so the details and menu items are visible again.
+                    unpost_menu(option_menu);
+                    if (node_alive) {
+                        draw_options_window_content(option_menu_win, thread_node);
+                    } else {
+                        werase(option_menu_win);
+                        box(option_menu_win, 0, 0);
+                        wrefresh(option_menu_win);
+                    }
+                    post_menu(option_menu);
+                    wrefresh(option_menu_win);
+
+                    if (!node_alive) {
+                        show_message_and_wait(option_menu_win, 13, "Thread exited and removed.");
                     }
                 } else if (strcmp(option_name, "Read Thread Memory (force page-in)") == 0) {
                     // Signal the thread to read through all its allocated memory.
@@ -751,12 +845,8 @@ void show_thread_options_submenu(thread_node_t *thread_node) {
                     thread_node->data->should_read_memory = 1;
 
                     // Print confirmation
-                    show_message_and_wait(option_menu_win, 15,
+                    show_message_and_wait(option_menu_win, 13,
                                           "Thread signaled to read memory (forcing page-ins).");
-                } else if (strcmp(option_name, "Show Thread Details") == 0) {
-                    // The details are already shown at the top of this window
-                    show_message_and_wait(option_menu_win, 15,
-                                          "Details shown above. Press any key to continue.");
                 }
                 break;
             }
@@ -768,7 +858,7 @@ cleanup_options:
     // Clean up and return to thread list
     unpost_menu(option_menu);
     free_menu(option_menu);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         free_item(option_items[i]);
     }
     free(option_items);
@@ -1033,19 +1123,12 @@ int main() {
         pthread_mutex_lock(&list_mutex);
         int active_count = 0;
         size_t total_allocated = 0;
-        thread_node_t *current = thread_list;
-        while (current) {
-            active_count++;
-            if (current->data->desc) {
-                total_allocated += current->data->desc->allocated_mb;
-            }
-            current = current->next;
-        }
+        get_thread_stats(&active_count, &total_allocated);
         pthread_mutex_unlock(&list_mutex);
 
         // Redraw the whole screen
         erase();
-        draw_header_lines();
+        draw_header_lines("Arrows/j/k: Navigate | Enter: Select | v: Threads | q: Quit");
         draw_thread_table();
 
         // Show a transient message (e.g. after creating a thread) above the status bar

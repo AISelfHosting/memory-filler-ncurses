@@ -26,7 +26,7 @@ The program follows a main-thread + worker-thread model:
 - Confirmation dialogs before exiting a thread or quitting the program
 - Per-thread "Exit Thread" option — signals a specific thread to free its memory and exit
 - Per-thread "Read Thread Memory (force page-in)" option — forces the thread to read one byte from every 4KB page across all its allocated blocks, triggering page-ins from swap
-- Per-thread "Show Thread Details" option — shows name, target, allocated size, state, creation time and malloc failure count
+- Light blue title for each menu level (main menu, thread list, thread options), with the screen cleared on entering a submenu so only the current menu is visible
 - Malloc failure tracking with an ERROR state after repeated failures
 - Graceful cleanup of all allocated memory and worker threads on exit
 - Support for quitting with 'q' or 'Q' keys, and jumping to the thread list with 'v'
